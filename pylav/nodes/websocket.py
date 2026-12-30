@@ -67,6 +67,14 @@ if typing.TYPE_CHECKING:
     from pylav.players.player import Player
 
 
+# Maximum time in seconds between connection attempts
+MAX_RECONNECT_DELAY = 30
+
+
+class UnsupportedNodeVersionException(Exception):
+    """Raised when the node runs a Lavalink version which isn't supported"""
+
+
 class WebSocket:
     """Represents the WebSocket connection with Lavalink"""
 
@@ -249,30 +257,31 @@ class WebSocket:
                     attempt,
                     max_attempts_str,
                 )
-                await self.node.fetch_api_version()
-                self._api_version = self.node.api_version
-                if self._api_version < 4:
-                    self._logger.critical(
-                        "Node %s is not running a supported Lavalink version (%s:%s - %s)",
-                        self._node.identifier,
-                        self._host,
-                        self._port,
-                        self.node.version,
-                    )
-                    raise OSError
-                if self._session_id is not None:
-                    headers["Session-Id"] = self._session_id
-                ws_uri = self.node.get_endpoint_websocket()
                 try:
+                    await self.node.fetch_api_version()
+                    self._api_version = self.node.api_version
+                    if self._api_version < 4:
+                        self._logger.critical(
+                            "Node %s is not running a supported Lavalink version (%s:%s - %s)",
+                            self._node.identifier,
+                            self._host,
+                            self._port,
+                            self.node.version,
+                        )
+                        raise UnsupportedNodeVersionException
+                    if self._session_id is not None:
+                        headers["Session-Id"] = self._session_id
+                    ws_uri = self.node.get_endpoint_websocket()
                     self._ws = await self._session.ws_connect(url=ws_uri, headers=headers, heartbeat=60, timeout=600)
                     await self._node.update_features()
                     self._connecting = False
                     backoff.reset()
                 except (
-                    aiohttp.ClientConnectorError,
-                    aiohttp.WSServerHandshakeError,
-                    aiohttp.ServerDisconnectedError,
+                    aiohttp.ClientError,
+                    OSError,
+                    asyncio.TimeoutError,
                 ) as ce:
+                    await self._close_ws()
                     if self.client.is_shutting_down:
                         self._connecting = False
                         return
@@ -280,9 +289,9 @@ class WebSocket:
                         self._logger.warning(
                             "Invalid response received; this may indicate that "
                             "Lavalink is not running, or is running on a port different "
-                            "to the one you passed to `add_node` (%s - %s)",
-                            ws_uri,
-                            headers,
+                            "to the one you passed to `add_node` (%s:%s)",
+                            self._host,
+                            self._port,
                         )
                     elif isinstance(ce, aiohttp.WSServerHandshakeError):
                         if ce.status in (
@@ -305,7 +314,9 @@ class WebSocket:
                             "and not Lavalink. Check your ports, and try again",
                             ce.status,
                         )
-                    await asyncio.sleep(backoff.delay())
+                    else:
+                        self._logger.warning("Failed to connect to the node: %r", ce)
+                    await asyncio.sleep(min(backoff.delay(), MAX_RECONNECT_DELAY))
                 else:
                     #  asyncio.ensure_future(self._listen())
 
@@ -320,7 +331,7 @@ class WebSocket:
                 "A WebSocket connection could not be established within %s attempts",
                 attempt,
             )
-        except OSError:
+        except UnsupportedNodeVersionException:
             self._connecting = False
             if self._ws and not self._ws.closed and not self._ws._closing:
                 await self._ws.close(code=4014, message=b"Shutting down")
@@ -348,12 +359,17 @@ class WebSocket:
                     )
                     await self._websocket_closed(msg.data, msg.extra)
                     return
-                else:
+                elif msg.type == aiohttp.WSMsgType.ERROR:
+                    self._logger.error("Exception in WebSocket! %r", msg.data)
+                    break
+                try:
                     await self.handle_message(msg.json(loads=json.loads))
-                # elif msg.type == aiohttp.WSMsgType.ERROR and not self.client.is_shutting_down:
-                #     exc = self._ws.exception()
-                #     self._logger.error("Exception in WebSocket! %s", exc)
-                #     break
+                except Exception:  # noqa
+                    if not self.ready.is_set():
+                        # Failed to start the session, so the connection isn't usable
+                        raise
+                    # The connection is fine, a problem with a single player shouldn't affect all the others
+                    self._logger.exception("Exception while handling a WebSocket message")
             await self._websocket_closed()
         except Exception:  # noqa
             if not self.client.is_shutting_down:
@@ -376,7 +392,7 @@ class WebSocket:
             code,
             reason,
         )
-        self._ws = None
+        await self._close_ws()
         await self.node.node_manager.node_disconnect(self.node, code, reason)
         if not self._connect_task.cancelled():
             self._connect_task.cancel()
@@ -385,6 +401,13 @@ class WebSocket:
             return
         self._connect_task = asyncio.ensure_future(self.connect())
         self._connect_task.add_done_callback(self._done_callback)
+
+    async def _close_ws(self) -> None:
+        """Drops the current connection, closing it if it's still open so it isn't left behind on the node"""
+        ws, self._ws = self._ws, None
+        if ws is not None and not ws.closed:
+            with contextlib.suppress(Exception):
+                await ws.close()
 
     async def handle_message(self, data: JSON_DICT_TYPE) -> None:
         """

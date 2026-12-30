@@ -29,6 +29,12 @@ if TYPE_CHECKING:
 LOGGER = getLogger("PyLav.NodeManager")
 
 
+# How long to wait for the first node to connect on startup, Lavalink may still be starting
+NODE_STARTUP_TIMEOUT = 120
+# How long to wait for the remaining nodes once one is connected
+NODE_STARTUP_GRACE_PERIOD = 10
+
+
 class NodeManager:
     """Manages nodes and their connections to the client."""
 
@@ -430,8 +436,21 @@ class NodeManager:
         self.client.dispatch_event(NodeConnectedEvent(node))
 
     async def _player_change_node_task(self, node):
-        for player in iter(self.player_queue):
-            await player.change_node(node, forced=True)
+        await node.websocket.wait_until_ready()
+        # If the session wasn't resumed then Lavalink doesn't know what the players were doing
+        resend = not node.websocket.resumed
+        players = self.player_queue
+        del self.player_queue
+        for player in players:
+            if self.client.player_manager.get(player.guild.id) is not player:
+                # Disconnected while waiting for the node
+                continue
+            try:
+                await player.change_node(node, forced=True, resend=resend)
+            except Exception:
+                # One broken player shouldn't stop the others from being moved
+                LOGGER.exception("Failed to move player %s", player.guild.id)
+                continue
             # noinspection PyProtectedMember
             node._logger.debug("Successfully moved %s", player.guild.id)
         # noinspection PyProtectedMember
@@ -440,7 +459,6 @@ class NodeManager:
             for player in iter(node._original_players):
                 await player.change_node(node, forced=True)
                 player._original_node = None
-        del self.player_queue
         self._player_migrate_task = None
 
     async def node_disconnect(self, node: Node, code: int, reason: str) -> None:
@@ -469,6 +487,8 @@ class NodeManager:
         self.client.dispatch_event(NodeDisconnectedEvent(node, code, reason))
         best_node = await self.find_best_node(region=node.region)
         if not best_node or not best_node.available:
+            for player in node.players:
+                await player.save_position_on_disconnect()
             self.player_queue = self.player_queue + node.players
             LOGGER.error("Unable to move players, no available nodes! Waiting for a node to become available")
             return
@@ -507,11 +527,17 @@ class NodeManager:
                 return True
             LOGGER.warning("No nodes found, please add some nodes")
             raise PyLavNotInitializedException("Failed to connect to any nodes")
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.ALL_COMPLETED)
+        # Nodes keep retrying in the background, so don't let an offline one block the startup forever
+        pending = set(tasks)
+        deadline = asyncio.get_running_loop().time() + NODE_STARTUP_TIMEOUT
+        while pending and not any(node.available for node in nodes_list):
+            if (remaining := deadline - asyncio.get_running_loop().time()) <= 0:
+                break
+            __, pending = await asyncio.wait(pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+        if pending:
+            __, pending = await asyncio.wait(pending, timeout=NODE_STARTUP_GRACE_PERIOD)
         for task in pending:
             task.cancel()
-        for result in done:
-            result.result()
         len_nodes = sum(1 for node in nodes_list if node.available)
         if len_nodes == 0:
             raise PyLavNotInitializedException("No nodes are available")

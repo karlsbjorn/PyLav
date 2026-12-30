@@ -116,6 +116,10 @@ if TYPE_CHECKING:
     from pylav.players.manager import PlayerController
 
 
+# How many unplayable autoplay tracks to skip in a row before stopping
+MAX_FAILED_AUTOPLAY_TRACKS = 10
+
+
 class Player(VoiceProtocol):
     __slots__ = (
         "ready",
@@ -172,6 +176,7 @@ class Player(VoiceProtocol):
         "_last_track_stuck_check",
         "_last_track_stuck_position",
         "_paused_position",
+        "_position_on_disconnect",
     )
     _config: PlayerConfig
     _global_config: PlayerConfig
@@ -249,6 +254,7 @@ class Player(VoiceProtocol):
         self._last_track_stuck_check = 0
         self._last_track_stuck_position = -1
         self._waiting_for_node = asyncio.Event()
+        self._position_on_disconnect: int | None = None
 
     def __hash__(self):
         return hash((self.channel.guild.id, self.channel_id))
@@ -745,6 +751,16 @@ class Player(VoiceProtocol):
         if return_position:
             return player.track.info.position or 0 if player.track else 0
 
+    async def _get_raw_position(self) -> int:
+        """Returns the position to send to the node, i.e. without the Timescale filter adjustment"""
+        if not self.paused and not self._last_update:
+            # The node hasn't reported a position for this track yet
+            return 0
+        position = await self.position()
+        if self.timescale.changed:
+            position = self.timescale.reverse_position(position)
+        return int(position)
+
     async def fetch_position(self, skip_fetch: bool = False) -> float:
         """Returns the position in the track"""
         pos = await self.position()
@@ -917,6 +933,31 @@ class Player(VoiceProtocol):
             self._logger.trace("Auto save task for %s - Saving the player at %s", self, get_now_utc())
             await self.save()
 
+    async def _find_node_with_feature(self, feature: str | None, not_region: str | None = None) -> Node:
+        """Finds the best node with the given feature.
+
+        If no node is connected this waits for one, but if the connected nodes simply don't support the feature
+        this raises straight away, as waiting could block the player (and the node's event listener) forever.
+        """
+        node_manager = self.node.node_manager
+        node = await node_manager.find_best_node(
+            region=None if not_region else self.region,
+            not_region=not_region,
+            feature=feature,
+            coordinates=self.coordinates,
+        )
+        if not node and not node_manager.available_nodes:
+            self._logger.warning("No nodes available - Waiting for one to become available!")
+            await node_manager.find_best_node(region=self.region, coordinates=self.coordinates, wait=True)
+        if not node:
+            node = await node_manager.find_best_node(region=self.region, feature=feature, coordinates=self.coordinates)
+        if not node:
+            self._logger.warning("No node with %s functionality available!", feature)
+            raise NoNodeWithRequestFunctionalityAvailableException(
+                f"No node with {feature} functionality available", feature
+            )
+        return node
+
     async def change_to_best_node(
         self, feature: str = None, ops: bool = True, forced: bool = True, skip_position_fetch: bool = False
     ) -> Node | None:
@@ -928,24 +969,7 @@ class Player(VoiceProtocol):
         """
         if feature is None and self.current:
             feature = await self.current.requires_capability()
-        node = await self.node.node_manager.find_best_node(
-            region=self.region, feature=feature, coordinates=self.coordinates
-        )
-        if not node:
-            self._logger.warning(
-                "No node with %s functionality available - Waiting for one to become available!", feature
-            )
-            node = await self.node.node_manager.find_best_node(
-                region=self.region, feature=feature, coordinates=self.coordinates, wait=True
-            )
-
-        if feature and not node:
-            self._logger.warning(
-                "No node with %s functionality available after one temporarily became available!", feature
-            )
-            raise NoNodeWithRequestFunctionalityAvailableException(
-                f"No node with {feature} functionality available", feature
-            )
+        node = await self._find_node_with_feature(feature)
         if node != self.node or (not ops) or forced:
             await self.change_node(node, ops=ops, skip_position_fetch=skip_position_fetch, forced=forced)
             return node
@@ -961,24 +985,7 @@ class Player(VoiceProtocol):
         """
         if feature is None and self.current:
             feature = await self.current.requires_capability()
-        node = await self.node.node_manager.find_best_node(
-            not_region=self.region, feature=feature, coordinates=self.coordinates
-        )
-        if not node:
-            self._logger.warning(
-                "No node with %s functionality available - Waiting for one to become available!", feature
-            )
-            node = await self.node.node_manager.find_best_node(
-                region=self.region, feature=feature, coordinates=self.coordinates, wait=True
-            )
-
-        if feature and not node:
-            self._logger.warning(
-                "No node with %s functionality available after one temporarily became available!", feature
-            )
-            raise NoNodeWithRequestFunctionalityAvailableException(
-                f"No node with {feature} functionality available", feature
-            )
+        node = await self._find_node_with_feature(feature, not_region=self.region)
 
         if node != self.node or (not ops) or forced:
             await self.change_node(node, ops=ops, skip_position_fetch=skip_position_fetch, forced=forced)
@@ -1166,12 +1173,17 @@ class Player(VoiceProtocol):
         async with self.__playing_lock:
             if self.history.empty():
                 raise TrackNotFoundException(_("There are no tracks currently in the player history."))
+            track = self.history.raw_queue[0]
+            needs_new_node = await track.query() and not self.node.has_source(await track.requires_capability())
+            if needs_new_node:
+                # Raises before the player is modified if the track can't be played
+                await self._find_node_with_feature(await track.requires_capability())
             self.stopped = False
             track = await self.history.get()
             if self.current:
                 self.last_track = self.current
 
-            if await track.query() and not self.node.has_source(await track.requires_capability()):
+            if needs_new_node:
                 self.current = None
                 await self.change_to_best_node(feature=await track.requires_capability(), skip_position_fetch=True)
 
@@ -1195,16 +1207,20 @@ class Player(VoiceProtocol):
             track = await Track.build_track(
                 node=self.node, data=track, query=query, requester=requester.id, player_instance=self
             )
+            needs_new_node = await track.query() and not self.node.has_source(await track.requires_capability())
+            if needs_new_node:
+                # Raises before the player is modified if the track can't be played
+                await self._find_node_with_feature(await track.requires_capability())
             self.next_track = None
             self.last_track = None
             self.stopped = False
             if self.current:
-                self.current.timestamp = self.fetch_position()
+                self.current.timestamp = await self._get_raw_position() if await self.current.is_seekable() else 0
                 await self.queue.put([self.current], 0)
                 self.next_track = self.current
                 self.last_track = self.current
 
-            if await track.query() and not self.node.has_source(await track.requires_capability()):
+            if needs_new_node:
                 self.current = None
                 await self.change_to_best_node(feature=await track.requires_capability(), skip_position_fetch=True)
             self.current = track
@@ -1229,7 +1245,8 @@ class Player(VoiceProtocol):
         no_replace: bool = False,
         bypass_cache: bool = False,
         node: Node = None,
-    ) -> None:  # sourcery skip: low-code-quality
+        track_finished: bool = False,
+    ) -> None:
         """Plays the given track.
 
         Parameters
@@ -1258,54 +1275,92 @@ class Player(VoiceProtocol):
             If set to true, the track will not be looked up in the cache. Defaults to `False`.
         node: Optional[:class:`Node`]
             The node to use. Defaults the best available node with the needed feature.
+        track_finished: Optional[:class:`bool`]
+            Whether this was called because the current track played until its end. Defaults to `False`.
         """
-        # sourcery no-metrics
+        failed_autoplay_tracks = 0
         async with self.__playing_lock:
-            auto_play, payload = await self._on_play_reset()
-            if track is not None and isinstance(track, (Track, APITrack, dict, str, type(None))):
-                track = await Track.build_track(
-                    node=self.node, data=track, query=query, requester=requester.id, player_instance=self
+            while True:
+                played, auto_play = await self._try_play(
+                    track=track,
+                    query=query,
+                    requester=requester,
+                    start_time=start_time,
+                    end_time=end_time,
+                    no_replace=no_replace,
+                    node=node,
+                    track_finished=track_finished,
+                    allow_autoplay=failed_autoplay_tracks < MAX_FAILED_AUTOPLAY_TRACKS,
                 )
-            if self.current:
-                await self._process_repeat_on_play()
-            if self.current:
-                await self.history.put([self.current], discard=True)
-                self.last_track = self.current
-            self.current = None
-            if not track:
-                auto_play, track, returned = await self._process_play_no_track(auto_play, track)
-                if returned:
+                if played:
                     return
-            if await track.query() is None:
-                track._query = await Query.from_base64(track.encoded, lazy=True)
-            if node:
-                if self.node != node:
-                    await self.change_node(node)
-            else:
-                try:
-                    await self.change_to_best_node(feature=await track.requires_capability(), skip_position_fetch=True)
-                except NoNodeWithRequestFunctionalityAvailableException as exc:
-                    await self._process_error_on_play(exc, track)
-                    return
-            track._node = self.node
+                # The track can't be played, move on to the next one in the queue
+                failed_autoplay_tracks += auto_play
+                track, query, start_time, end_time, track_finished = None, None, 0, None, False
 
-            await self._process_partial_payload(end_time, payload, start_time, track)
+    async def _try_play(
+        self,
+        track: Track | APITrack | dict | str | None,
+        query: Query | None,
+        requester: discord.Member,
+        start_time: int,
+        end_time: int | None,
+        no_replace: bool,
+        node: Node | None,
+        track_finished: bool,
+        allow_autoplay: bool,
+    ) -> tuple[bool, bool]:  # sourcery skip: low-code-quality
+        """Tries to play the given track, or the next one in the queue. Must be called with the playing lock held.
 
-            if no_replace is None:
-                no_replace = False
-            if not isinstance(no_replace, bool):
-                raise TypeError("no_replace must be a bool")
-            if not track.encoded:
-                return await self.play(None, None, requester or self.bot.user, node=node)
-            self.current = track
-            self.next_track = None if self.queue.empty() else self.queue.raw_queue.popleft()
-            payload["encodedTrack"] = track.encoded
-            if self.volume_filter:
-                payload["volume"] = self.volume
+        Returns whether playback was handled (`False` if the track can't be played and should be skipped),
+        and whether the track came from autoplay.
+        """
+        auto_play, payload = await self._on_play_reset()
+        if track is not None and isinstance(track, (Track, APITrack, dict, str, type(None))):
+            track = await Track.build_track(
+                node=self.node, data=track, query=query, requester=requester.id, player_instance=self
+            )
+        if self.current:
+            await self._process_repeat_on_play(track_finished)
+        if self.current:
+            await self.history.put([self.current], discard=True)
+            self.last_track = self.current
+        self.current = None
+        if not track:
+            auto_play, track, returned = await self._process_play_no_track(auto_play, track, allow_autoplay)
+            if returned:
+                return True, auto_play
+        if await track.query() is None:
+            track._query = await Query.from_base64(track.encoded, lazy=True)
+        if node:
+            if self.node != node:
+                await self.change_node(node)
+        else:
+            try:
+                await self.change_to_best_node(feature=await track.requires_capability(), skip_position_fetch=True)
+            except NoNodeWithRequestFunctionalityAvailableException as exc:
+                await self._process_error_on_play(exc, track)
+                return False, auto_play
+        track._node = self.node
 
-            await self.node.patch_session_player(guild_id=self.guild.id, payload=payload, no_replace=no_replace)
-            if auto_play:
-                self.node.dispatch_event(TrackAutoPlayEvent(player=self, track=track))
+        await self._process_partial_payload(end_time, payload, start_time, track)
+
+        if no_replace is None:
+            no_replace = False
+        if not isinstance(no_replace, bool):
+            raise TypeError("no_replace must be a bool")
+        if not track.encoded:
+            return False, auto_play
+        self.current = track
+        self.next_track = None if self.queue.empty() else self.queue.raw_queue.popleft()
+        payload["encodedTrack"] = track.encoded
+        if self.volume_filter:
+            payload["volume"] = self.volume
+
+        await self.node.patch_session_player(guild_id=self.guild.id, payload=payload, no_replace=no_replace)
+        if auto_play:
+            self.node.dispatch_event(TrackAutoPlayEvent(player=self, track=track))
+        return True, auto_play
 
     async def _process_partial_payload(self, end_time, payload, start_time, track: Track):
         if start_time or track.timestamp:
@@ -1357,12 +1412,15 @@ class Player(VoiceProtocol):
         auto_play = False
         self.next_track = None
         self.last_track = None
+        self._position_on_disconnect = None
         return auto_play, payload
 
-    async def _process_play_no_track(self, auto_play, track):
+    async def _process_play_no_track(self, auto_play, track, allow_autoplay: bool = True):
         if self.queue.empty():
-            if await self.autoplay_enabled() and (
-                available_tracks := await (await self.get_auto_playlist()).fetch_tracks()
+            if (
+                allow_autoplay
+                and await self.autoplay_enabled()
+                and (available_tracks := await (await self.get_auto_playlist()).fetch_tracks())
             ):
                 auto_play, track = await self._process_autoplay_on_play(available_tracks)
             else:
@@ -1391,7 +1449,6 @@ class Player(VoiceProtocol):
             ),
         )
         self.node.dispatch_event(event)
-        await self._handle_event(event)
 
     async def _process_autoplay_on_play(self, available_tracks):
         available_tracks = {track["encoded"]: track for track in available_tracks}
@@ -1415,9 +1472,11 @@ class Player(VoiceProtocol):
         self.next_track = None
         return auto_play, track
 
-    async def _process_repeat_on_play(self):
+    async def _process_repeat_on_play(self, track_finished: bool = False):
         if await self.config.fetch_repeat_current():
-            await self.add(self.current.requester_id, self.current)
+            # Only repeat straight away if the track ended by itself,
+            # otherwise it would be impossible to skip it, and a broken track would be retried forever
+            await self.add(self.current.requester_id, self.current, index=0 if track_finished else None)
         elif await self.config.fetch_repeat_queue():
             await self.add(self.current.requester_id, self.current, index=-1)
 
@@ -1590,7 +1649,12 @@ class Player(VoiceProtocol):
             or isinstance(event, TrackStuckEvent)
         ):
             self.last_track = self.current
-            await self.next()
+            await self.play(
+                None,
+                None,
+                self.bot.user,  # type: ignore
+                track_finished=isinstance(event, TrackEndEvent),
+            )
             self.next_track = None if self.queue.empty() else self.queue.raw_queue.popleft()
 
     async def _update_state(self, state: State) -> None:
@@ -1612,7 +1676,12 @@ class Player(VoiceProtocol):
         self.node.dispatch_event(event)
 
     async def change_node(
-        self, node: Node, ops: bool = True, forced: bool = False, skip_position_fetch: bool = False
+        self,
+        node: Node,
+        ops: bool = True,
+        forced: bool = False,
+        skip_position_fetch: bool = False,
+        resend: bool = False,
     ) -> None:
         """
         Changes the player's node
@@ -1626,14 +1695,18 @@ class Player(VoiceProtocol):
             Whether to force the change
         skip_position_fetch: :class:`bool`
             Whether to skip the position fetch.
+        resend: :class:`bool`
+            Whether to send the player's state even if the node is the same,
+            necessary when the node lost it, i.e. after Lavalink is restarted.
         """
-        if node == self.node and self.node.available and ops and not forced:
+        if node == self.node and self.node.available and ops and not forced and not resend:
             return
         payload = {}
         old_node = self.node
-        position = await self.fetch_position(skip_fetch=skip_position_fetch)
-        if self.timescale.changed:
-            position = self.timescale.reverse_position(position)
+        if self._position_on_disconnect is None:
+            position = await self._get_raw_position()
+        else:
+            position = self._position_on_disconnect
         self.node = node
         await asyncio.wait_for(self._waiting_for_node.wait(), timeout=None)
         await node.websocket.wait_until_ready()
@@ -1648,8 +1721,6 @@ class Player(VoiceProtocol):
                 payload = {"encodedTrack": self.current.encoded, "position": int(position)}
                 if self.paused:
                     payload["paused"] = self.paused
-
-                self._last_update = time.time() * 1000
 
             if self.has_effects:
                 payload["filters"] = node.get_filter_payload(
@@ -1669,8 +1740,17 @@ class Player(VoiceProtocol):
                 payload["volume"] = self.volume
         if old_node.identifier != node.identifier:
             node.dispatch_event(NodeChangedEvent(self, old_node, node))
-            if payload:
-                await node.patch_session_player(guild_id=self.guild.id, payload=payload)
+        if payload and (resend or old_node.identifier != node.identifier):
+            await node.patch_session_player(guild_id=self.guild.id, payload=payload)
+            if self.current:
+                self._last_position = position
+                self._last_update = time.time() * 1000
+        self._position_on_disconnect = None
+
+    async def save_position_on_disconnect(self) -> None:
+        """Remember where the track was when its node disconnected, as nothing plays until it's back"""
+        if self._position_on_disconnect is None and self.current:
+            self._position_on_disconnect = await self._get_raw_position()
 
     async def connect(
         self,
