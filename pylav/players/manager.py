@@ -287,6 +287,7 @@ class PlayerController:
         tasks = [
             asyncio.create_task(self._restore_player(p))
             async for p in self.client.player_state_db_manager.fetch_all_players()
+            if p.playing  # False when the bot left the channel before it was shut down
         ]
         await asyncio.gather(*tasks, return_exceptions=True)
         LOGGER.info("Restored %s player states", len(self.players))

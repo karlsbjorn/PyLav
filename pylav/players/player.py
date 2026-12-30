@@ -1755,6 +1755,7 @@ class Player(VoiceProtocol):
             self.current = None
             with contextlib.suppress(ValueError):
                 await self.player_manager.remove(self.channel.guild.id)
+            await self._mark_saved_state_inactive()
             if not maybe_resuming:
                 await self.node.delete_session_player(self.guild.id)
             with contextlib.suppress(JobLookupError):
@@ -1774,6 +1775,17 @@ class Player(VoiceProtocol):
                     job_id=f"{self.bot.user.id}-{self.guild.id}-auto_save_task"
                 )
             self.cleanup()
+
+    async def _mark_saved_state_inactive(self) -> None:
+        """Stop the saved state from being restored on startup, unless PyLav itself is shutting down."""
+        client = self.player_manager.client
+        if client.is_shutting_down:
+            return
+        try:
+            await client.player_state_db_manager.mark_player_inactive(self.guild.id)
+        except Exception:
+            # The rest of the disconnect cleanup must still run
+            self._logger.exception("Failed to mark the saved player state as inactive")
 
     async def stop(self, requester: discord.Member) -> None:
         """Stops the player"""

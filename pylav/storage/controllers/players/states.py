@@ -41,6 +41,12 @@ class PlayerStateController:
         ).where(PlayerStateRow.bot == self.client.bot.user.id):
             yield PlayerState(**entry)
 
+    async def mark_player_inactive(self, guild_id: int) -> None:
+        """Keep the saved state, so it can be resumed on the next connect, but don't restore it on startup."""
+        await PlayerStateRow.update({PlayerStateRow.playing: False}).where(
+            (PlayerStateRow.bot == self.client.bot.user.id) & (PlayerStateRow.id == guild_id)
+        )
+
     async def delete_player(self, guild_id: int) -> None:
         await PlayerStateRow.delete().where(
             (PlayerStateRow.bot == self.client.bot.user.id) & (PlayerStateRow.id == guild_id)
